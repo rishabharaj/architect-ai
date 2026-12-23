@@ -37,13 +37,16 @@ export default function SignUpPage() {
     }
 
     setIsLoading(true);
-    const { error } = await signUpWithEmail(email, password, fullName);
+    const { error, requiresVerification } = await signUpWithEmail(email, password, fullName);
     setIsLoading(false);
     if (error) {
       toast.error(error);
-    } else {
+    } else if (requiresVerification) {
       toast.success("Account created! Please check your email.");
       setIsSuccess(true);
+    } else {
+      toast.success("Account created and signed in!");
+      router.push("/");
     }
   };
 

@@ -6,7 +6,8 @@ import { Button } from "@/components/ui/button";
 import { motion, AnimatePresence } from "framer-motion";
 import { toast } from "sonner";
 import ReactMarkdown from "react-markdown";
-import { auth } from "@/lib/firebase";
+import { apiFetch } from "@/lib/api";
+import { useAuth } from "@/hooks/useAuth";
 import type { ArchitectureEntry } from "@/hooks/useArchitect";
 
 interface Message {
@@ -47,11 +48,8 @@ async function streamChat({
 }) {
   for (let attempt = 0; attempt <= STREAM_MAX_RETRIES; attempt++) {
     try {
-      const resp = await fetch(CHAT_URL, {
+      const resp = await apiFetch(CHAT_URL, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
         body: JSON.stringify({
           action: "chat",
           idea,
@@ -172,6 +170,7 @@ function CopyButton({ text, className = "" }: { text: string; className?: string
 }
 
 export function AIChatPanel({ idea, architecture, blueprintId }: AIChatPanelProps) {
+  const { user } = useAuth();
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
@@ -191,17 +190,43 @@ export function AIChatPanel({ idea, architecture, blueprintId }: AIChatPanelProp
     };
   }, []);
 
-  // Load initial messages
+  // Load initial messages (from Python backend when signed in with a blueprintId, else localStorage)
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        setMessages(JSON.parse(saved));
+    let cancelled = false;
+    const loadMessages = async () => {
+      if (user && blueprintId) {
+        try {
+          const res = await apiFetch(`/api/blueprints/${blueprintId}/messages`);
+          if (res.ok) {
+            const data = await res.json();
+            if (!cancelled && Array.isArray(data)) {
+              const mapped: Message[] = data.map((m: { role: string; content: string }) => ({
+                role: m.role === "assistant" ? "assistant" : "user",
+                content: m.content,
+              }));
+              setMessages(mapped);
+              saveToStorage(mapped);
+              return;
+            }
+          }
+        } catch {
+          // Fall back to localStorage below
+        }
       }
-    } catch (e) {
-      console.error('Failed to load chat history', e);
-    }
-  }, [STORAGE_KEY]);
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (!cancelled) {
+          setMessages(saved ? JSON.parse(saved) : []);
+        }
+      } catch (e) {
+        console.error('Failed to load chat history', e);
+      }
+    };
+    loadMessages();
+    return () => {
+      cancelled = true;
+    };
+  }, [STORAGE_KEY, user, blueprintId]);
 
   const saveToStorage = (newMessages: Message[]) => {
     try {
@@ -219,16 +244,28 @@ export function AIChatPanel({ idea, architecture, blueprintId }: AIChatPanelProp
     scrollRef.current?.scrollTo(0, scrollRef.current.scrollHeight);
   }, [messages]);
 
-  // Save a chat message (fire-and-forget) — placeholder for future DB integration
+  // Persist a chat message to the Python FastAPI backend (fire-and-forget)
   const saveChatMessage = async (role: "user" | "assistant", content: string) => {
-    if (!blueprintId) return;
+    if (!blueprintId || !user) return;
     try {
-      const currentUser = auth?.currentUser;
-      if (!currentUser) return;
-      // TODO: Save to Firestore when ready
-      // For now we just check auth — no DB writes yet
+      await apiFetch(`/api/blueprints/${blueprintId}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ role, content }),
+      });
     } catch {
       // Silent fail — chat saving shouldn't block UX
+    }
+  };
+
+  const clearChatMessages = async () => {
+    setMessages([]);
+    saveToStorage([]);
+    if (blueprintId && user) {
+      try {
+        await apiFetch(`/api/blueprints/${blueprintId}/messages`, { method: "DELETE" });
+      } catch {
+        // Silent fail
+      }
     }
   };
 
@@ -336,10 +373,7 @@ export function AIChatPanel({ idea, architecture, blueprintId }: AIChatPanelProp
               </div>
               {messages.length > 0 && (
                 <button
-                  onClick={() => {
-                    setMessages([]);
-                    saveToStorage([]);
-                  }}
+                  onClick={clearChatMessages}
                   title="Clear Chat"
                   className="p-1.5 hover:bg-secondary rounded-md text-muted-foreground hover:text-destructive transition-colors"
                 >

@@ -60,8 +60,13 @@ export function ArchitecturePanel({ idea, architecture, guide, isGeneratingGuide
   };
 
   const handleExport = async (type: "md" | "pdf") => {
-    if (type === "md") downloadMarkdown(idea, architecture, guide);
-    else await downloadPDF(idea, architecture, guide);
+    try {
+      if (type === "md") await downloadMarkdown(idea, architecture, guide);
+      else await downloadPDF(idea, architecture, guide);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Export failed";
+      toast.error(msg);
+    }
   };
 
   if (phase === "input") {

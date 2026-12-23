@@ -45,8 +45,7 @@ import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 
 import { useAuth } from "@/hooks/useAuth"
-import { db, auth } from "@/lib/firebase"
-import { collection, query, orderBy, onSnapshot, doc, deleteDoc, updateDoc } from "firebase/firestore"
+import { apiFetch, BLUEPRINTS_UPDATED_EVENT, notifyBlueprintsUpdated } from "@/lib/api"
 import { toast } from "sonner"
 
 interface AppSidebarProps {
@@ -77,7 +76,7 @@ function SidebarCloseButton() {
 }
 
 export function AppSidebar({ currentBlueprintId, onSelectBlueprint, onNewBlueprint }: AppSidebarProps) {
-  const { user } = useAuth();
+  const { user, signOut } = useAuth();
   const [chats, setChats] = React.useState<Chat[]>([]);
   // Delete Dialog Status
   const [chatToDelete, setChatToDelete] = React.useState<Chat | null>(null);
@@ -88,29 +87,37 @@ export function AppSidebar({ currentBlueprintId, onSelectBlueprint, onNewBluepri
   const [showSignOutConfirm, setShowSignOutConfirm] = React.useState(false);
   const [profileExpanded, setProfileExpanded] = React.useState(false);
 
-  React.useEffect(() => {
-    if (!user || !db) {
+  const loadChats = React.useCallback(async () => {
+    if (!user) {
       setChats([]);
       return;
     }
-    const q = query(collection(db, "users", user.uid, "chats"), orderBy("createdAt", "desc"));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const loaded: Chat[] = [];
-      snapshot.forEach((doc) => {
-        loaded.push({ id: doc.id, ...doc.data() } as Chat);
-      });
-      setChats(loaded);
-    });
-    return unsubscribe;
+    try {
+      const res = await apiFetch("/api/blueprints");
+      if (!res.ok) return;
+      const data = await res.json();
+      setChats(Array.isArray(data) ? data : []);
+    } catch {
+      // Keep current list on transient errors
+    }
   }, [user]);
 
+  React.useEffect(() => {
+    loadChats();
+    const handler = () => { loadChats(); };
+    window.addEventListener(BLUEPRINTS_UPDATED_EVENT, handler);
+    return () => window.removeEventListener(BLUEPRINTS_UPDATED_EVENT, handler);
+  }, [loadChats]);
+
   const handleDelete = async () => {
-    if (!user || !chatToDelete || !db) return;
+    if (!user || !chatToDelete) return;
     try {
-      await deleteDoc(doc(db, "users", user.uid, "chats", chatToDelete.id));
+      const res = await apiFetch(`/api/blueprints/${chatToDelete.id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Delete failed");
       if (currentBlueprintId === chatToDelete.id) {
         onNewBlueprint();
       }
+      notifyBlueprintsUpdated();
       toast.success("Chat deleted");
     } catch (err) {
       toast.error("Failed to delete chat");
@@ -120,11 +127,14 @@ export function AppSidebar({ currentBlueprintId, onSelectBlueprint, onNewBluepri
   };
 
   const handleRename = async () => {
-    if (!user || !chatToRename || !newName.trim() || !db) return;
+    if (!user || !chatToRename || !newName.trim()) return;
     try {
-      await updateDoc(doc(db, "users", user.uid, "chats", chatToRename.id), {
-        name: newName.trim(),
+      const res = await apiFetch(`/api/blueprints/${chatToRename.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: newName.trim() }),
       });
+      if (!res.ok) throw new Error("Rename failed");
+      notifyBlueprintsUpdated();
       toast.success("Chat renamed");
     } catch (err) {
       toast.error("Failed to rename chat");
@@ -174,8 +184,8 @@ export function AppSidebar({ currentBlueprintId, onSelectBlueprint, onNewBluepri
                   <span className="font-medium text-foreground">{chats.length}</span>
                 </div>
                 <div className="flex justify-between items-center">
-                  <span>Server Node</span>
-                  <span className="font-medium text-foreground">Cloud Edge</span>
+                  <span>Backend</span>
+                  <span className="font-medium text-foreground">Python FastAPI</span>
                 </div>
               </div>
               <Button
@@ -318,7 +328,7 @@ export function AppSidebar({ currentBlueprintId, onSelectBlueprint, onNewBluepri
               variant="destructive"
               onClick={async () => {
                 setShowSignOutConfirm(false);
-                await auth?.signOut();
+                await signOut();
                 toast.success("Signed out successfully");
               }}
               className="h-10 w-full bg-destructive hover:bg-destructive/90 text-destructive-foreground drop-shadow-md font-medium"

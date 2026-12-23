@@ -1,0 +1,22 @@
+# State
+
+- **Active Phase**: Complete
+- **Completed**:
+  - Phase 1: Full audit of `rishabharaj/architect-ai` (commit `893e558`) and `.planning/` specs.
+  - Phase 2: FastAPI backend scaffold (`backend/pyproject.toml`, `.env.example`, `Dockerfile`, `app/config.py`, `app/core/*`).
+  - Phase 3: Multi-key Fireworks pool with 1-to-1 proxy URL pairing, cooldowns, concurrency semaphore (held for full SSE stream lifetime), retries, JSON mode, and streaming SSE chat (`app/services/key_pool.py`, `app/services/ai_engine.py`).
+  - Phase 4: Async SQLAlchemy 2.0 DB models & session (`app/db/*`), self-contained JWT/bcrypt auth service & routes (`app/services/auth_service.py`, `app/api/routes/auth.py`), blueprint CRUD + guest sync + chat message persistence (`app/api/routes/blueprints.py`), and unified `/api/architect-ai` + RESTful `/api/architect/*` routes.
+  - Phase 5: Pure-Python Markdown/PDF export service (`fpdf2`) & endpoints, knowledge base data & endpoints, FastAPI app factory & `/health` (`app/main.py`).
+  - Phase 6: Wired Next.js frontend to the Python backend (`next.config.js`, `.env.local.example`, `src/lib/api.ts`, `useAuth.tsx`, `useArchitect.ts`, `AppSidebar.tsx`, `AIChatPanel.tsx`, `KnowledgeBasePanel.tsx`, `ArchitecturePanel.tsx`, `exportBlueprint.ts`, `app/auth/signup/page.tsx`, new `app/auth/reset-password/page.tsx`, updated `README.md` and `.gitignore`); removed `app/api/architect-ai/route.ts`, `app/auth/callback/route.ts`, `src/lib/firebase.ts`, and `firestore.rules`.
+  - Phase 7: Verified backend across all 5 tiers + live `uvicorn` smoke test.
+- **Verification Results**:
+  - `compileall -q app tests`: exit 0
+  - `uv run ruff check app tests`: `All checks passed!`
+  - `uv run mypy app`: `Success: no issues found in 32 source files`
+  - `uv run pytest -v`: `24 passed in 4.28s`
+  - `uv build`: built `architect_ai_backend-1.0.0.tar.gz` and `architect_ai_backend-1.0.0-py3-none-any.whl`
+  - `node --check next.config.js`: exit 0
+  - Live `uvicorn` smoke test: `/health` returned `status: "ok", database: "ok"` and `/openapi.json` exposed 25 paths.
+- **Not Yet Verified**:
+  - Next.js `npm install` / `tsc --noEmit` / `next build` were not run because `node_modules` was not installed in the cloned workspace.
+  - `package.json` still lists the unused `firebase` dependency (left untouched to avoid drifting `package-lock.json` without `npm install`).

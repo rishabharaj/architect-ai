@@ -1,10 +1,9 @@
 "use client";
 
 import { useState, useCallback, useEffect, useRef } from "react";
-import { auth, db } from "@/lib/firebase";
-import { doc, setDoc, getDoc, collection } from "firebase/firestore";
-import { onAuthStateChanged } from "firebase/auth";
 import { toast } from "sonner";
+import { apiFetch, extractErrorMessage, notifyBlueprintsUpdated } from "@/lib/api";
+import { useAuth } from "@/hooks/useAuth";
 
 const SESSION_KEY = "architect-ai-state";
 
@@ -46,6 +45,7 @@ export interface GuideData {
 }
 
 export function useArchitect() {
+  const { user } = useAuth();
   const [idea, setIdea] = useState("");
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [currentQuestion, setCurrentQuestion] = useState<MCQuestion | null>(null);
@@ -61,30 +61,50 @@ export function useArchitect() {
   const isSyncingRef = useRef(false);
 
   // ── Persist state to localStorage so refreshes don't lose progress ──
-  const persistState = useCallback((overrides?: Partial<{
-    idea: string; architecture: ArchitectureEntry[]; completedCategories: string[];
-    remainingCategories: string[]; guide: GuideData | null; phase: string;
-    currentQuestion: MCQuestion | null; blueprintId: string | null;
-  }>) => {
-    try {
-      const state = {
-        idea: overrides?.idea ?? idea,
-        architecture: overrides?.architecture ?? architecture,
-        completedCategories: overrides?.completedCategories ?? completedCategories,
-        remainingCategories: overrides?.remainingCategories ?? remainingCategories,
-        guide: overrides?.guide ?? guide,
-        phase: overrides?.phase ?? phase,
-        currentQuestion: overrides?.currentQuestion ?? currentQuestion,
-        blueprintId: overrides?.blueprintId ?? blueprintId,
-        customCategories: customCategories,
-      };
-      localStorage.setItem(SESSION_KEY, JSON.stringify(state));
-    } catch {
-      // localStorage may be unavailable
-    }
-  }, [idea, architecture, completedCategories, remainingCategories, guide, phase, currentQuestion, blueprintId, customCategories]);
+  const persistState = useCallback(
+    (
+      overrides?: Partial<{
+        idea: string;
+        architecture: ArchitectureEntry[];
+        completedCategories: string[];
+        remainingCategories: string[];
+        guide: GuideData | null;
+        phase: string;
+        currentQuestion: MCQuestion | null;
+        blueprintId: string | null;
+      }>
+    ) => {
+      try {
+        const state = {
+          idea: overrides?.idea ?? idea,
+          architecture: overrides?.architecture ?? architecture,
+          completedCategories: overrides?.completedCategories ?? completedCategories,
+          remainingCategories: overrides?.remainingCategories ?? remainingCategories,
+          guide: overrides?.guide ?? guide,
+          phase: overrides?.phase ?? phase,
+          currentQuestion: overrides?.currentQuestion ?? currentQuestion,
+          blueprintId: overrides?.blueprintId ?? blueprintId,
+          customCategories,
+        };
+        localStorage.setItem(SESSION_KEY, JSON.stringify(state));
+      } catch {
+        // localStorage may be unavailable
+      }
+    },
+    [
+      idea,
+      architecture,
+      completedCategories,
+      remainingCategories,
+      guide,
+      phase,
+      currentQuestion,
+      blueprintId,
+      customCategories,
+    ]
+  );
 
-  // ── Restore state from localStorage on mount (survives page refreshes) ──
+  // ── Restore state from localStorage on mount ──
   useEffect(() => {
     if (restoredRef.current) return;
     restoredRef.current = true;
@@ -108,67 +128,86 @@ export function useArchitect() {
 
   // ── Auto-save state to localStorage on every meaningful change ──
   useEffect(() => {
-    // Skip auto-save until initial restore is done
     if (!restoredRef.current) return;
-    // Only persist when user has started a session
     if (phase === "input" && !idea) return;
     try {
       const state = {
-        idea, architecture, completedCategories, remainingCategories,
-        guide, phase, currentQuestion, blueprintId, customCategories,
+        idea,
+        architecture,
+        completedCategories,
+        remainingCategories,
+        guide,
+        phase,
+        currentQuestion,
+        blueprintId,
+        customCategories,
       };
       localStorage.setItem(SESSION_KEY, JSON.stringify(state));
     } catch {
       // localStorage may be unavailable
     }
-  }, [idea, architecture, completedCategories, remainingCategories, guide, phase, currentQuestion, blueprintId, customCategories]);
+  }, [
+    idea,
+    architecture,
+    completedCategories,
+    remainingCategories,
+    guide,
+    phase,
+    currentQuestion,
+    blueprintId,
+    customCategories,
+  ]);
 
-  // Save blueprint to Firestore
-  const saveBlueprint = useCallback(async (
-    currentIdea: string,
-    currentArch: ArchitectureEntry[],
-    currentCompleted: string[],
-    currentRemaining: string[],
-    currentGuide: GuideData | null,
-    currentPhase: string,
-    currentBlueprintId: string | null,
-  ) => {
-    try {
-      const currentUser = auth?.currentUser;
-      if (!currentUser || !db) return currentBlueprintId;
+  // Save blueprint to Python FastAPI backend
+  const saveBlueprint = useCallback(
+    async (
+      currentIdea: string,
+      currentArch: ArchitectureEntry[],
+      currentCompleted: string[],
+      currentRemaining: string[],
+      currentGuide: GuideData | null,
+      currentPhase: string,
+      currentBlueprintId: string | null,
+      question: MCQuestion | null = null
+    ) => {
+      if (!user) return currentBlueprintId;
+      try {
+        const payload = {
+          name: currentIdea || "New Architecture",
+          idea: currentIdea,
+          architecture: currentArch,
+          completed_categories: currentCompleted,
+          remaining_categories: currentRemaining,
+          custom_categories: customCategories,
+          current_question: question,
+          guide: currentGuide,
+          phase: currentPhase,
+        };
 
-      const chatsRef = collection(db, "users", currentUser.uid, "chats");
-      const blueprintRef = currentBlueprintId ? doc(chatsRef, currentBlueprintId) : doc(chatsRef);
+        const path = currentBlueprintId
+          ? `/api/blueprints/${currentBlueprintId}`
+          : "/api/blueprints";
+        const method = currentBlueprintId ? "PATCH" : "POST";
 
-      const payload: any = {
-        name: currentIdea || "New Architecture",
-        idea: currentIdea,
-        architecture: currentArch,
-        completed_categories: currentCompleted,
-        remaining_categories: currentRemaining,
-        custom_categories: customCategories,
-        guide: currentGuide,
-        phase: currentPhase,
-        updated_at: new Date().toISOString(),
-      };
-
-      if (!currentBlueprintId) {
-        payload.createdAt = new Date().toISOString();
+        const res = await apiFetch(path, {
+          method,
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) return currentBlueprintId;
+        const saved = await res.json();
+        notifyBlueprintsUpdated();
+        return (saved?.id as string) || currentBlueprintId;
+      } catch (err) {
+        console.error("Failed to save blueprint:", err);
+        return currentBlueprintId;
       }
+    },
+    [user, customCategories]
+  );
 
-      await setDoc(blueprintRef, payload, { merge: true });
-      return blueprintRef.id;
-    } catch (err) {
-      console.error("Failed to save blueprint:", err);
-      return currentBlueprintId;
-    }
-  }, [customCategories]);
-
-  // Call Next.js API route with automatic retry on rate limits
   const activeAbortRef = useRef<AbortController | null>(null);
 
-  const callArchitectAPI = useCallback(async (body: any) => {
-    // Abort any previous in-flight request for the same action to prevent duplicates
+  const callArchitectAPI = useCallback(async (body: Record<string, unknown>) => {
     if (activeAbortRef.current) {
       activeAbortRef.current.abort();
     }
@@ -180,9 +219,8 @@ export function useArchitect() {
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       try {
-        const res = await fetch("/api/architect-ai", {
+        const res = await apiFetch("/api/architect-ai", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
           signal: abortController.signal,
         });
@@ -190,7 +228,6 @@ export function useArchitect() {
         if (res.status === 429 || res.status === 503) {
           if (attempt < MAX_RETRIES) {
             const delay = RETRY_DELAYS[attempt] + Math.random() * 500;
-            console.log(`Rate limited (${res.status}), retrying in ${Math.round(delay)}ms... (attempt ${attempt + 1}/${MAX_RETRIES})`);
             await new Promise((resolve) => setTimeout(resolve, delay));
             continue;
           }
@@ -198,101 +235,136 @@ export function useArchitect() {
 
         if (!res.ok) {
           const errData = await res.json().catch(() => ({ error: "Request failed" }));
-          throw new Error(errData.error || `Request failed with status ${res.status}`);
+          throw new Error(extractErrorMessage(errData, `Request failed with status ${res.status}`));
         }
 
         return res.json();
-      } catch (err: any) {
-        if (err.name === "AbortError") {
+      } catch (err: unknown) {
+        const error = err as Error;
+        if (error.name === "AbortError") {
           throw new Error("Request was cancelled");
         }
-        // On network errors, retry
-        if (attempt < MAX_RETRIES && err.message?.includes("fetch")) {
+        if (attempt < MAX_RETRIES && error.message?.includes("fetch")) {
           const delay = RETRY_DELAYS[attempt] + Math.random() * 500;
           await new Promise((resolve) => setTimeout(resolve, delay));
           continue;
         }
-        throw err;
+        throw error;
       }
     }
     throw new Error("Request failed after multiple retries. Please try again.");
   }, []);
 
-  const analyzeIdea = useCallback(async (userIdea: string) => {
-    setIdea(userIdea);
-    setIsAnalyzing(true);
-    setPhase("deciding");
-    try {
-      const data = await callArchitectAPI({ action: "analyze", idea: userIdea });
+  const analyzeIdea = useCallback(
+    async (userIdea: string) => {
+      setIdea(userIdea);
+      setIsAnalyzing(true);
+      setPhase("deciding");
+      try {
+        const data = await callArchitectAPI({ action: "analyze", idea: userIdea });
 
-      const cats = data?.categories as string[] || [];
-      const remaining = cats.slice(1);
-      setRemainingCategories(remaining);
-      if (data?.question) setCurrentQuestion(data.question);
+        const cats = (data?.categories as string[]) || [];
+        const remaining = cats.slice(1);
+        setRemainingCategories(remaining);
+        const question = (data?.question as MCQuestion) || null;
+        if (question) setCurrentQuestion(question);
 
-      const id = await saveBlueprint(userIdea, [], [], remaining, null, "deciding", null);
-      if (id) setBlueprintId(id);
-    } catch (err: any) {
-      console.error("Analysis failed:", err);
-      if (err?.message) toast.error(err.message);
-    } finally {
-      setIsAnalyzing(false);
-    }
-  }, [saveBlueprint, callArchitectAPI]);
-
-  const selectOption = useCallback(async (questionId: string, category: string, selection: string) => {
-    setIsAnalyzing(true);
-    const newEntry: ArchitectureEntry = { category, selection };
-    const updatedArch = [...architecture, newEntry];
-    const updatedCategories = [...completedCategories, category];
-    setArchitecture(updatedArch);
-    setCompletedCategories(updatedCategories);
-
-    const updatedRemaining = remainingCategories.filter(c => c !== category);
-    setRemainingCategories(updatedRemaining);
-
-    try {
-      const data = await callArchitectAPI({
-        action: "next_question",
-        idea,
-        decisions: updatedArch,
-        completedCategories: updatedCategories,
-        remainingCategories: updatedRemaining,
-      });
-
-      let finalArch = updatedArch;
-      if (data?.question) {
-        setCurrentQuestion(data.question);
+        const id = await saveBlueprint(userIdea, [], [], remaining, null, "deciding", null, question);
+        if (id) setBlueprintId(id);
+      } catch (err: unknown) {
+        console.error("Analysis failed:", err);
+        const msg = err instanceof Error ? err.message : "Analysis failed";
+        toast.error(msg);
+      } finally {
+        setIsAnalyzing(false);
       }
-      if (data?.details) {
-        finalArch = [...updatedArch];
-        finalArch[finalArch.length - 1] = { ...finalArch[finalArch.length - 1], details: data.details };
-        setArchitecture(finalArch);
+    },
+    [saveBlueprint, callArchitectAPI]
+  );
+
+  const selectOption = useCallback(
+    async (_questionId: string, category: string, selection: string) => {
+      setIsAnalyzing(true);
+      const newEntry: ArchitectureEntry = { category, selection };
+      const updatedArch = [...architecture, newEntry];
+      const updatedCategories = [...completedCategories, category];
+      setArchitecture(updatedArch);
+      setCompletedCategories(updatedCategories);
+
+      const updatedRemaining = remainingCategories.filter((c) => c !== category);
+      setRemainingCategories(updatedRemaining);
+
+      try {
+        const data = await callArchitectAPI({
+          action: "next_question",
+          idea,
+          decisions: updatedArch,
+          completedCategories: updatedCategories,
+          remainingCategories: updatedRemaining,
+        });
+
+        let finalArch = updatedArch;
+        let nextQuestion: MCQuestion | null = null;
+        if (data?.question) {
+          nextQuestion = data.question as MCQuestion;
+          setCurrentQuestion(nextQuestion);
+        }
+        if (data?.details) {
+          finalArch = [...updatedArch];
+          finalArch[finalArch.length - 1] = {
+            ...finalArch[finalArch.length - 1],
+            details: data.details,
+          };
+          setArchitecture(finalArch);
+        }
+
+        let newPhase: "deciding" | "complete" = "deciding";
+        if (data?.complete) {
+          setCurrentQuestion(null);
+          nextQuestion = null;
+          setPhase("complete");
+          newPhase = "complete";
+        }
+
+        const id = await saveBlueprint(
+          idea,
+          finalArch,
+          updatedCategories,
+          updatedRemaining,
+          null,
+          newPhase,
+          blueprintId,
+          nextQuestion
+        );
+        if (id) setBlueprintId(id);
+      } catch (err: unknown) {
+        console.error("Next question failed:", err);
+        const msg = err instanceof Error ? err.message : "Failed to fetch next question";
+        toast.error(msg);
+      } finally {
+        setIsAnalyzing(false);
       }
+    },
+    [
+      idea,
+      architecture,
+      completedCategories,
+      remainingCategories,
+      blueprintId,
+      saveBlueprint,
+      callArchitectAPI,
+    ]
+  );
 
-      let newPhase: "deciding" | "complete" = "deciding";
-      if (data?.complete) {
-        setCurrentQuestion(null);
-        setPhase("complete");
-        newPhase = "complete";
+  const addCategory = useCallback(
+    (category: string) => {
+      if (!completedCategories.includes(category) && !remainingCategories.includes(category)) {
+        setRemainingCategories((prev) => [...prev, category]);
+        setCustomCategories((prev) => [...prev, category]);
       }
-
-      const id = await saveBlueprint(idea, finalArch, updatedCategories, updatedRemaining, null, newPhase, blueprintId);
-      if (id) setBlueprintId(id);
-    } catch (err: any) {
-      console.error("Next question failed:", err);
-      if (err?.message) toast.error(err.message);
-    } finally {
-      setIsAnalyzing(false);
-    }
-  }, [idea, architecture, completedCategories, remainingCategories, blueprintId, saveBlueprint, callArchitectAPI]);
-
-  const addCategory = useCallback((category: string) => {
-    if (!completedCategories.includes(category) && !remainingCategories.includes(category)) {
-      setRemainingCategories(prev => [...prev, category]);
-      setCustomCategories(prev => [...prev, category]);
-    }
-  }, [completedCategories, remainingCategories]);
+    },
+    [completedCategories, remainingCategories]
+  );
 
   const generateGuide = useCallback(async () => {
     setIsGeneratingGuide(true);
@@ -304,15 +376,33 @@ export function useArchitect() {
       });
       if (data?.guide) {
         setGuide(data.guide);
-        await saveBlueprint(idea, architecture, completedCategories, remainingCategories, data.guide, "complete", blueprintId);
+        await saveBlueprint(
+          idea,
+          architecture,
+          completedCategories,
+          remainingCategories,
+          data.guide,
+          "complete",
+          blueprintId,
+          null
+        );
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Guide generation failed:", err);
-      if (err?.message) toast.error(err.message);
+      const msg = err instanceof Error ? err.message : "Guide generation failed";
+      toast.error(msg);
     } finally {
       setIsGeneratingGuide(false);
     }
-  }, [idea, architecture, completedCategories, remainingCategories, blueprintId, saveBlueprint, callArchitectAPI]);
+  }, [
+    idea,
+    architecture,
+    completedCategories,
+    remainingCategories,
+    blueprintId,
+    saveBlueprint,
+    callArchitectAPI,
+  ]);
 
   const reset = useCallback(() => {
     setIdea("");
@@ -325,78 +415,112 @@ export function useArchitect() {
     setIsGeneratingGuide(false);
     setBlueprintId(null);
     setCustomCategories([]);
-    try { localStorage.removeItem(SESSION_KEY); } catch {}
+    try {
+      localStorage.removeItem(SESSION_KEY);
+    } catch {
+      // Ignore
+    }
   }, []);
 
-  // Load saved blueprints from Firestore
-  const loadBlueprint = useCallback(async (id: string) => {
-    const currentUser = auth?.currentUser;
-    if (!currentUser || !db) return;
-    try {
-      const docRef = doc(db, "users", currentUser.uid, "chats", id);
-      const snapshot = await getDoc(docRef);
-      if (snapshot.exists()) {
-        const data = snapshot.data();
+  const loadBlueprint = useCallback(
+    async (id: string) => {
+      if (!user) return;
+      try {
+        const res = await apiFetch(`/api/blueprints/${id}`);
+        if (!res.ok) {
+          toast.error("Failed to load blueprint");
+          return;
+        }
+        const data = await res.json();
         setIdea(data.idea || "");
         setArchitecture(data.architecture || []);
         setCompletedCategories(data.completed_categories || []);
         setRemainingCategories(data.remaining_categories || []);
         setCustomCategories(data.custom_categories || []);
+        setCurrentQuestion(data.current_question || null);
         setGuide(data.guide || null);
         setPhase(data.phase || "input");
         setBlueprintId(id);
+      } catch (err) {
+        console.error("Failed to load blueprint:", err);
       }
-    } catch (err) {
-      console.error("Failed to load blueprint:", err);
-    }
-  }, []);
+    },
+    [user]
+  );
 
-  // Listen to auth state changes to detect when a guest user signs in/up
+  // Sync guest session to Python backend when a user signs in
   useEffect(() => {
-    if (!auth) return;
-    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
-      if (currentUser && restoredRef.current && idea && !blueprintId && !isSyncingRef.current) {
-        isSyncingRef.current = true;
-        console.log("Guest session detected upon sign in. Syncing to Firestore...");
-        try {
-          const id = await saveBlueprint(
+    if (!user || !restoredRef.current || !idea || blueprintId || isSyncingRef.current) return;
+    isSyncingRef.current = true;
+    (async () => {
+      try {
+        const res = await apiFetch("/api/blueprints/sync", {
+          method: "POST",
+          body: JSON.stringify({
+            name: idea || "New Architecture",
             idea,
             architecture,
-            completedCategories,
-            remainingCategories,
+            completed_categories: completedCategories,
+            remaining_categories: remainingCategories,
+            custom_categories: customCategories,
+            current_question: currentQuestion,
             guide,
             phase,
-            null
-          );
-          if (id) {
-            setBlueprintId(id);
-            // Also need to update the localStorage to include this blueprintId
-            try {
-              const saved = localStorage.getItem(SESSION_KEY);
-              if (saved) {
-                const state = JSON.parse(saved);
-                state.blueprintId = id;
-                localStorage.setItem(SESSION_KEY, JSON.stringify(state));
-              }
-            } catch (err) {
-              console.error("Failed to update localStorage with synced blueprintId:", err);
+          }),
+        });
+        if (!res.ok) return;
+        const synced = await res.json();
+        if (synced?.id) {
+          setBlueprintId(synced.id);
+          try {
+            const saved = localStorage.getItem(SESSION_KEY);
+            if (saved) {
+              const state = JSON.parse(saved);
+              state.blueprintId = synced.id;
+              localStorage.setItem(SESSION_KEY, JSON.stringify(state));
             }
-            toast.success("Guest session synced to your account!");
+          } catch {
+            // Ignore
           }
-        } catch (err) {
-          console.error("Failed to sync guest session:", err);
-        } finally {
-          isSyncingRef.current = false;
+          notifyBlueprintsUpdated();
+          toast.success("Guest session synced to your account!");
         }
+      } catch (err) {
+        console.error("Failed to sync guest session:", err);
+      } finally {
+        isSyncingRef.current = false;
       }
-    });
-    return () => unsubscribe();
-  }, [idea, blueprintId, architecture, completedCategories, remainingCategories, guide, phase, saveBlueprint]);
+    })();
+  }, [
+    user,
+    idea,
+    blueprintId,
+    architecture,
+    completedCategories,
+    remainingCategories,
+    customCategories,
+    currentQuestion,
+    guide,
+    phase,
+  ]);
 
   return {
-    idea, phase, isAnalyzing, currentQuestion, architecture,
-    completedCategories, remainingCategories, guide, isGeneratingGuide,
-    analyzeIdea, selectOption, addCategory, generateGuide, reset, loadBlueprint, blueprintId,
+    idea,
+    phase,
+    isAnalyzing,
+    currentQuestion,
+    architecture,
+    completedCategories,
+    remainingCategories,
+    guide,
+    isGeneratingGuide,
+    analyzeIdea,
+    selectOption,
+    addCategory,
+    generateGuide,
+    reset,
+    loadBlueprint,
+    blueprintId,
     persistState,
   };
 }

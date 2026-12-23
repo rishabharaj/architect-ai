@@ -1,11 +1,12 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { BookOpen, ArrowLeft, CheckCircle2, XCircle, Key, Package, Columns2 } from "lucide-react";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { apiFetch } from "@/lib/api";
 
 interface TechOption {
   name: string;
@@ -218,10 +219,28 @@ const knowledgeBase: KBCategory[] = [
 type View = "categories" | "options" | "detail" | "compare-select" | "compare-view";
 
 export function KnowledgeBasePanel() {
+  const [categories, setCategories] = useState<KBCategory[]>(knowledgeBase);
   const [selectedCategory, setSelectedCategory] = useState<KBCategory | null>(null);
   const [selectedTech, setSelectedTech] = useState<TechOption | null>(null);
   const [view, setView] = useState<View>("categories");
   const [compareItems, setCompareItems] = useState<TechOption[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch("/api/knowledge-base", {}, { auth: false, retryOn401: false })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && Array.isArray(data) && data.length > 0) {
+          setCategories(data);
+        }
+      })
+      .catch(() => {
+        // Keep built-in fallback if backend is offline
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleBack = () => {
     if (view === "detail") {
@@ -291,7 +310,7 @@ export function KnowledgeBasePanel() {
                 <p className="text-xs text-muted-foreground mb-4">
                   Research technologies before making architecture decisions.
                 </p>
-                {knowledgeBase.map((cat) => (
+                {categories.map((cat) => (
                   <button
                     key={cat.name}
                     onClick={() => { setSelectedCategory(cat); setView("options"); }}
