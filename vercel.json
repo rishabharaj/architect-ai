@@ -20,7 +20,6 @@
   ],
   "functions": {
     "api/index.py": {
-      "includeFiles": "backend/app/**",
       "excludeFiles": "{backend/.venv/**,backend/tests/**,backend/dist/**,node_modules/**,.next/**}",
       "maxDuration": 60
     }

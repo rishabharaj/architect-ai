@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     fireworks_api_keys: str = ""
     fireworks_proxy_urls: str = ""
     fireworks_api_url: str = "https://api.fireworks.ai/inference/v1/chat/completions"
-    fireworks_model: str = "accounts/fireworks/models/deepseek-v4-flash-0731"
+    fireworks_model: str = "accounts/fireworks/models/deepseek-v4p1-flash"
     ai_request_timeout_seconds: float = 30.0
     ai_stream_timeout_seconds: float = 60.0
     max_concurrent_requests: int = 50

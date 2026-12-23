@@ -12,7 +12,7 @@
 
 ## 🔥 Features
 
-- **💡 AI Idea Analysis & Guided Decisions**: Multi-step MCQ architecture workflow powered by Fireworks AI (`deepseek-v4-flash-0731`) or any OpenAI-compatible endpoint.
+- **💡 AI Idea Analysis & Guided Decisions**: Multi-step MCQ architecture workflow powered by Fireworks AI (`deepseek-v4p1-flash`) or any OpenAI-compatible endpoint.
 - **💬 Streaming AI Architect Chat**: OpenAI-compatible Server-Sent Events (SSE) with persistent per-blueprint chat history.
 - **🛡️ Production Resilience**:
   - Multi-key pool (`FIREWORKS_API_KEYS`) with 1-to-1 reverse proxy pairing (`FIREWORKS_PROXY_URLS`, compatible with [cloudflare-proxy-worker.js](./cloudflare-proxy-worker.js))
