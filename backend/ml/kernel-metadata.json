@@ -1,0 +1,15 @@
+{
+  "id": "REPLACE_WITH_KAGGLE_USERNAME/architect-ai-qlora-trainer",
+  "title": "Architect AI QLoRA Trainer",
+  "code_file": "train_qlora.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "REPLACE_WITH_KAGGLE_USERNAME/architect-ai-dataset"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

@@ -131,7 +131,17 @@ def create_app(
             "aiConfigured": key_pool_size > 0,
             "keyPoolSize": key_pool_size,
             "model": cfg.fireworks_model,
+            "fastModel": cfg.fireworks_fast_model or cfg.fireworks_model,
+            "hybridGraphEnabled": cfg.use_hybrid_graph,
             "googleOAuthConfigured": bool(cfg.google_client_id),
+        }
+
+    @app.get("/api/metrics", tags=["System"])
+    async def get_metrics() -> dict[str, Any]:
+        return {
+            "usage": app.state.ai_engine.metrics.to_dict(),
+            "cacheEntries": len(app.state.ai_engine.cache),
+            "hybridGraphEnabled": cfg.use_hybrid_graph,
         }
 
     app.include_router(architect.router)

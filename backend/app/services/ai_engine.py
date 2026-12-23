@@ -5,6 +5,7 @@ import json
 import logging
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import asdict, dataclass
 from typing import Any, TypeVar
 
 import httpx
@@ -12,6 +13,18 @@ import httpx
 from app.config import Settings
 from app.core.cache import InFlightDeduplicator, TTLCache
 from app.core.json_utils import extract_json
+from app.schemas.architect import GuideData, MCQuestion
+from app.services.decision_graph import (
+    ESTIMATED_TOKENS_PER_ANALYZE_FULL,
+    ESTIMATED_TOKENS_PER_ANALYZE_HYBRID,
+    ESTIMATED_TOKENS_PER_NEXT_QUESTION,
+    build_compact_rag_context,
+    build_question_payload,
+    collect_required_env_vars,
+    list_all_category_names,
+    lookup_selection_details,
+    suggest_categories_for_idea,
+)
 from app.services.key_pool import APIKeyPool
 
 logger = logging.getLogger(__name__)
@@ -20,41 +33,39 @@ T = TypeVar("T")
 
 RETRY_DELAYS_SECONDS = (0.05, 0.15, 0.30)
 
-ANALYZE_SCHEMA = """{
-  "categories": ["string array of relevant architecture categories"],
-  "question": {
-    "id": "string",
-    "category": "string",
-    "question": "string",
-    "options": [{"label": "string", "description": "string"}],
-    "suggestions": ["string array of additional features/categories"]
-  }
-}"""
+# Compact schemas to minimize input/output token spend
+ANALYZE_CATEGORIES_SCHEMA = '{"categories":["string"],"suggestions":["string"]}'
+ANALYZE_SCHEMA = (
+    '{"categories":["string"],'
+    '"question":{"id":"string","category":"string","question":"string",'
+    '"options":[{"label":"string","description":"string"}],"suggestions":["string"]}}'
+)
+NEXT_QUESTION_SCHEMA = (
+    '{"question":{"id":"string","category":"string","question":"string",'
+    '"options":[{"label":"string","description":"string"}],"suggestions":["string"]},'
+    '"details":{"credentials":["string"],"apis":["string"],"libraries":["string"],"services":["string"]}}'
+)
+GUIDE_SCHEMA = (
+    '{"guide":{"projectStructure":["string"],'
+    '"implementationSteps":[{"step":1,"title":"string","description":"string"}],'
+    '"deploymentSteps":["string"],"envVars":["string"]}}'
+)
 
-NEXT_QUESTION_SCHEMA = """{
-  "question": {
-    "id": "string",
-    "category": "string",
-    "question": "string",
-    "options": [{"label": "string", "description": "string"}],
-    "suggestions": ["string array of additional categories/features"]
-  },
-  "details": {
-    "credentials": ["string array"],
-    "apis": ["string array"],
-    "libraries": ["string array"],
-    "services": ["string array"]
-  }
-}"""
 
-GUIDE_SCHEMA = """{
-  "guide": {
-    "projectStructure": ["string array of file/folder paths"],
-    "implementationSteps": [{"step": 1, "title": "string", "description": "string"}],
-    "deploymentSteps": ["string array"],
-    "envVars": ["string array"]
-  }
-}"""
+@dataclass
+class UsageMetrics:
+    """In-memory token and hybrid-graph savings counters."""
+
+    graph_hits: int = 0
+    cache_hits: int = 0
+    llm_calls: int = 0
+    model_fallbacks: int = 0
+    estimated_tokens_saved: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
 
 
 class AIEngineError(Exception):
@@ -91,6 +102,11 @@ def _is_rate_limit_error(status_code: int | None, message: str) -> bool:
     )
 
 
+def _is_model_not_found_error(status_code: int | None, message: str) -> bool:
+    lowered = message.lower()
+    return status_code == 404 and ("model not found" in lowered or "not deployed" in lowered)
+
+
 def _format_decisions_inline(decisions: list[dict[str, Any]]) -> str:
     return ", ".join(f"{d.get('category', '')}: {d.get('selection', '')}" for d in decisions)
 
@@ -99,8 +115,44 @@ def _format_decisions_multiline(decisions: list[dict[str, Any]]) -> str:
     return "\n".join(f"{d.get('category', '')}: {d.get('selection', '')}" for d in decisions)
 
 
+def _merge_env_vars(existing: list[str], required_keys: list[str]) -> list[str]:
+    merged: list[str] = []
+    seen_keys: set[str] = set()
+    for item in existing:
+        text = str(item).strip()
+        if not text:
+            continue
+        key_name = text.split("=", 1)[0].strip()
+        if key_name not in seen_keys:
+            seen_keys.add(key_name)
+            merged.append(text)
+    for key_name in required_keys:
+        if key_name not in seen_keys:
+            seen_keys.add(key_name)
+            merged.append(f"{key_name}=")
+    return merged
+
+
+def _validate_question(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return MCQuestion.model_validate(raw).model_dump()
+    except Exception:
+        return None
+
+
+def _validate_guide(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return GuideData.model_validate(raw).model_dump(by_alias=True)
+    except Exception:
+        return None
+
+
 class AIEngine:
-    """Resilient Fireworks AI / OpenAI-compatible architecture engine."""
+    """Hybrid 0-token decision graph + resilient Fireworks AI architecture engine."""
 
     def __init__(
         self,
@@ -118,6 +170,7 @@ class AIEngine:
             ttl_seconds=settings.cache_ttl_seconds,
         )
         self.deduplicator = deduplicator or InFlightDeduplicator()
+        self.metrics = UsageMetrics()
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_requests)
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
@@ -136,6 +189,21 @@ class AIEngine:
         if proxy_url:
             return f"{proxy_url.rstrip('/')}/chat/completions"
         return self.settings.fireworks_api_url
+
+    def _candidate_models(self, *, prefer_fast: bool) -> list[str]:
+        candidates: list[str] = []
+        if prefer_fast and self.settings.fireworks_fast_model:
+            candidates.append(self.settings.fireworks_fast_model)
+        candidates.append(self.settings.fireworks_model)
+        candidates.extend(self.settings.fallback_models_list)
+        # Deduplicate while preserving order
+        return list(dict.fromkeys(m.strip() for m in candidates if m.strip()))
+
+    def _record_usage(self, result: dict[str, Any]) -> None:
+        usage = result.get("usage")
+        if isinstance(usage, dict):
+            self.metrics.prompt_tokens += int(usage.get("prompt_tokens") or 0)
+            self.metrics.completion_tokens += int(usage.get("completion_tokens") or 0)
 
     async def _with_retry(
         self,
@@ -172,11 +240,16 @@ class AIEngine:
                 status_code = exc.status_code if isinstance(exc, _UpstreamAPIError) else None
                 key_invalid = _is_key_invalid_error(status_code, msg)
                 rate_limited = _is_rate_limit_error(status_code, msg)
+                model_missing = _is_model_not_found_error(status_code, msg)
                 self.key_pool.release(
                     key_state,
                     is_rate_limited=rate_limited,
                     is_key_invalid=key_invalid,
                 )
+
+                # Fail fast on missing model so caller can immediately rotate to fallback model
+                if model_missing:
+                    raise AIEngineError(msg, status_code=404) from exc
 
                 if key_invalid or rate_limited:
                     label = "restricted/invalid" if key_invalid else "rate-limited"
@@ -221,81 +294,163 @@ class AIEngine:
         system_prompt: str,
         user_prompt: str,
         json_schema: str,
+        *,
+        max_tokens: int,
+        prefer_fast: bool = False,
     ) -> dict[str, Any] | None:
         full_system_prompt = (
-            f"{system_prompt}\n\n"
-            f"You MUST respond with valid JSON matching this exact schema:\n"
-            f"{json_schema}\n\n"
-            "IMPORTANT: Do NOT include any thinking, reasoning, or explanation. "
-            "Do NOT wrap in markdown code fences. Output ONLY the raw JSON object."
+            f"{system_prompt}\n"
+            f"Return ONLY raw JSON matching: {json_schema}\n"
+            "No reasoning or markdown fences."
         )
-
-        async def _send(api_key: str, proxy_url: str | None) -> dict[str, Any]:
-            url = self._endpoint_for(proxy_url)
-            response = await self._client.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {api_key}",
-                },
-                json={
-                    "model": self.settings.fireworks_model,
-                    "messages": [
-                        {"role": "system", "content": full_system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.5,
-                    "max_tokens": 4096,
-                },
-                timeout=self.settings.ai_request_timeout_seconds,
-            )
-            if response.is_error:
-                raise _UpstreamAPIError(
-                    f"Fireworks API error {response.status_code}: {response.text}",
-                    status_code=response.status_code,
-                )
-            data: dict[str, Any] = response.json()
-            return data
+        models = self._candidate_models(prefer_fast=prefer_fast)
+        last_err: AIEngineError | None = None
 
         async with self._semaphore:
-            result = await self._with_retry(_send)
+            for idx, model in enumerate(models):
+                if idx > 0:
+                    self.metrics.model_fallbacks += 1
 
-        choices = result.get("choices") or []
-        if not choices:
-            return None
-        text = (choices[0].get("message") or {}).get("content")
-        if not text:
-            return None
-        return extract_json(text)
+                async def _send(
+                    api_key: str,
+                    proxy_url: str | None,
+                    *,
+                    selected_model: str = model,
+                ) -> dict[str, Any]:
+                    url = self._endpoint_for(proxy_url)
+                    response = await self._client.post(
+                        url,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {api_key}",
+                        },
+                        json={
+                            "model": selected_model,
+                            "messages": [
+                                {"role": "system", "content": full_system_prompt},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                            "response_format": {"type": "json_object"},
+                            "temperature": 0.4,
+                            "max_tokens": max_tokens,
+                        },
+                        timeout=self.settings.ai_request_timeout_seconds,
+                    )
+                    if response.is_error:
+                        raise _UpstreamAPIError(
+                            f"Fireworks API error {response.status_code}: {response.text}",
+                            status_code=response.status_code,
+                        )
+                    data: dict[str, Any] = response.json()
+                    return data
+
+                try:
+                    self.metrics.llm_calls += 1
+                    result = await self._with_retry(_send)
+                except AIEngineError as exc:
+                    if exc.status_code == 404 and idx + 1 < len(models):
+                        last_err = exc
+                        logger.warning("Model %s unavailable (404). Trying fallback.", model)
+                        continue
+                    raise
+
+                self._record_usage(result)
+                choices = result.get("choices") or []
+                if not choices:
+                    return None
+                text = (choices[0].get("message") or {}).get("content")
+                if not text:
+                    return None
+                return extract_json(text)
+
+        if last_err is not None:
+            raise last_err
+        return None
 
     async def analyze(self, idea: str) -> dict[str, Any]:
         cache_key = TTLCache.build_key("analyze", idea)
         cached = self.cache.get(cache_key)
         if cached is not None:
+            self.metrics.cache_hits += 1
+            self.metrics.estimated_tokens_saved += ESTIMATED_TOKENS_PER_ANALYZE_FULL
             return dict(cached)
 
+        if self.settings.use_hybrid_graph:
+            graph_cats, graph_suggestions, is_confident = suggest_categories_for_idea(idea)
+            if is_confident and graph_cats:
+                question = build_question_payload(
+                    graph_cats[0],
+                    idea,
+                    [],
+                    remaining_categories=graph_cats[1:],
+                )
+                if question is not None:
+                    question["suggestions"] = graph_suggestions
+                    payload: dict[str, Any] = {
+                        "categories": graph_cats,
+                        "question": question,
+                        "source": "graph",
+                    }
+                    self.metrics.graph_hits += 1
+                    self.metrics.estimated_tokens_saved += ESTIMATED_TOKENS_PER_ANALYZE_FULL
+                    self.cache.set(cache_key, payload)
+                    return payload
+
         async def _compute() -> dict[str, Any]:
+            if self.settings.use_hybrid_graph:
+                known_cats = ", ".join(list_all_category_names())
+                system_prompt = (
+                    f"Pick 5-9 relevant architecture categories (prefer from: {known_cats}) "
+                    "and up to 4 optional feature suggestions for the startup idea."
+                )
+                parsed = await self._call_json_mode(
+                    system_prompt,
+                    f"Idea: {idea}",
+                    ANALYZE_CATEGORIES_SCHEMA,
+                    max_tokens=self.settings.analyze_max_tokens,
+                    prefer_fast=True,
+                )
+                cats = [str(c) for c in (parsed or {}).get("categories") or [] if str(c).strip()]
+                if cats:
+                    first_q = build_question_payload(
+                        cats[0],
+                        idea,
+                        [],
+                        remaining_categories=cats[1:],
+                    )
+                    if first_q is not None:
+                        suggestions = [
+                            str(s) for s in (parsed or {}).get("suggestions") or [] if str(s).strip()
+                        ]
+                        if suggestions:
+                            first_q["suggestions"] = suggestions
+                        self.metrics.estimated_tokens_saved += (
+                            ESTIMATED_TOKENS_PER_ANALYZE_FULL - ESTIMATED_TOKENS_PER_ANALYZE_HYBRID
+                        )
+                        return {"categories": cats, "question": first_q, "source": "hybrid"}
+
             system_prompt = (
-                "You are a product architect AI. Given a startup idea, determine which architecture "
-                "categories are RELEVANT (typically 5-10 from: Platform, Frontend, Backend, Database, "
-                "Authentication, Payments, Notifications, Search, Analytics, Deployment, Infrastructure, "
-                "File Storage, CI/CD, Caching, Messaging/Queue, CDN, Monitoring, Email Service, etc. "
-                "or custom ones). Generate the first architecture decision question for the first "
-                "category. Each question should have between 2 and 6 options depending on how many "
-                "meaningful choices exist for that category. Simple binary decisions can have 2 options; "
-                'complex ones can have up to 6. The "suggestions" should be additional '
-                "features/categories the user might want to consider."
+                "Product architect AI. Select 5-9 relevant architecture categories for the startup "
+                "idea and generate the first MCQ (2-6 options) plus optional category suggestions."
             )
-            parsed = await self._call_json_mode(
+            parsed_full = await self._call_json_mode(
                 system_prompt,
                 f"Startup idea: {idea}",
                 ANALYZE_SCHEMA,
+                max_tokens=self.settings.next_question_max_tokens,
+                prefer_fast=True,
             )
-            return parsed or {"question": None, "categories": []}
+            if not parsed_full:
+                return {"question": None, "categories": []}
+            return {
+                "categories": [str(c) for c in parsed_full.get("categories") or []],
+                "question": _validate_question(parsed_full.get("question")),
+                "source": "llm",
+            }
 
         result: dict[str, Any] = await self.deduplicator.run(cache_key, _compute)
-        self.cache.set(cache_key, result)
+        if result.get("question") is not None:
+            self.cache.set(cache_key, result)
         return result
 
     async def next_question(
@@ -312,33 +467,78 @@ class AIEngine:
         cache_key = TTLCache.build_key("next_question", f"{idea}|{decisions_str}|{next_category}")
         cached = self.cache.get(cache_key)
         if cached is not None:
+            self.metrics.cache_hits += 1
+            self.metrics.estimated_tokens_saved += ESTIMATED_TOKENS_PER_NEXT_QUESTION
             return dict(cached)
+
+        if self.settings.use_hybrid_graph:
+            prev_details: dict[str, list[str]] | None = None
+            prev_is_known = True
+            if decisions:
+                last = decisions[-1]
+                prev_details = lookup_selection_details(
+                    str(last.get("category") or ""),
+                    str(last.get("selection") or ""),
+                    idea,
+                    decisions,
+                )
+                prev_is_known = prev_details is not None
+
+            graph_q = build_question_payload(
+                next_category,
+                idea,
+                decisions,
+                remaining_categories=remaining_categories[1:],
+            )
+            if graph_q is not None and prev_is_known:
+                payload: dict[str, Any] = {
+                    "question": graph_q,
+                    "details": prev_details,
+                    "complete": False,
+                    "source": "graph",
+                }
+                self.metrics.graph_hits += 1
+                self.metrics.estimated_tokens_saved += ESTIMATED_TOKENS_PER_NEXT_QUESTION
+                self.cache.set(cache_key, payload)
+                return payload
 
         async def _compute() -> dict[str, Any]:
             system_prompt = (
-                "You are a product architect AI. Based on the startup idea and previous decisions, "
-                f'generate the next architecture decision question for the "{next_category}" category. '
-                "Each question should have between 2 and 6 options depending on how many meaningful "
-                "choices exist. Simple binary decisions can have 2 options; complex ones can have up "
-                'to 6. Make options contextually relevant. The "details" field describes what\'s needed '
-                'for the PREVIOUS selection. The "suggestions" should be additional categories/features '
-                "not yet covered."
+                f'Product architect AI. Generate the next MCQ (2-6 options) for "{next_category}", '
+                "details needed for the PREVIOUS choice, and suggested extra categories."
             )
             parsed = await self._call_json_mode(
                 system_prompt,
-                f"Idea: {idea}\nPrevious decisions: {decisions_str}",
+                f"Idea: {idea}\nDecisions: {decisions_str}",
                 NEXT_QUESTION_SCHEMA,
+                max_tokens=self.settings.next_question_max_tokens,
+                prefer_fast=True,
             )
             if parsed:
+                validated_q = _validate_question(parsed.get("question"))
+                details = parsed.get("details")
+                # Prefer curated graph details when the previous choice is known
+                if self.settings.use_hybrid_graph and decisions:
+                    last = decisions[-1]
+                    graph_details = lookup_selection_details(
+                        str(last.get("category") or ""),
+                        str(last.get("selection") or ""),
+                        idea,
+                        decisions,
+                    )
+                    if graph_details is not None:
+                        details = graph_details
                 return {
-                    "question": parsed.get("question"),
-                    "details": parsed.get("details"),
-                    "complete": False,
+                    "question": validated_q,
+                    "details": details,
+                    "complete": validated_q is None,
+                    "source": "llm",
                 }
             return {"question": None, "complete": True}
 
         result: dict[str, Any] = await self.deduplicator.run(cache_key, _compute)
-        self.cache.set(cache_key, result)
+        if result.get("question") is not None:
+            self.cache.set(cache_key, result)
         return result
 
     async def generate_guide(
@@ -350,22 +550,36 @@ class AIEngine:
         cache_key = TTLCache.build_key("guide", f"{idea}|{decisions_str}")
         cached = self.cache.get(cache_key)
         if cached is not None:
+            self.metrics.cache_hits += 1
             return dict(cached)
 
         async def _compute() -> dict[str, Any]:
             system_prompt = (
-                "You are a product architect. Generate a complete implementation guide "
-                "based on the architecture decisions."
+                "Product architect. Output a concise, practical implementation guide matching the stack."
             )
             parsed = await self._call_json_mode(
                 system_prompt,
-                f"Idea: {idea}\nArchitecture:\n{decisions_str}",
+                f"Idea: {idea}\nStack:\n{decisions_str}",
                 GUIDE_SCHEMA,
+                max_tokens=self.settings.guide_max_tokens,
+                prefer_fast=False,
             )
-            return parsed or {"guide": None}
+            validated_guide = _validate_guide((parsed or {}).get("guide"))
+            if validated_guide is None:
+                return {"guide": None}
+
+            # Merge exact required env vars from the decision graph so none are missed
+            required_env = collect_required_env_vars(idea, decisions)
+            if required_env:
+                validated_guide["envVars"] = _merge_env_vars(
+                    list(validated_guide.get("envVars") or []),
+                    required_env,
+                )
+            return {"guide": validated_guide, "source": "llm"}
 
         result: dict[str, Any] = await self.deduplicator.run(cache_key, _compute)
-        self.cache.set(cache_key, result)
+        if result.get("guide") is not None:
+            self.cache.set(cache_key, result)
         return result
 
     async def open_chat_stream(
@@ -379,13 +593,18 @@ class AIEngine:
         then return an async iterator that holds the concurrency slot until finished.
         """
         decisions_str = _format_decisions_inline(decisions)
+        rag_snippet = build_compact_rag_context(idea, decisions) if self.settings.use_hybrid_graph else ""
+        rag_block = f"\nKey stack details:\n{rag_snippet}" if rag_snippet else ""
+
         system_prompt = (
-            f'You are an AI architect assistant. The user is building: "{idea}". '
-            f"Their architecture decisions so far: {decisions_str}. "
-            "Help them with technical questions about APIs, databases, deployment, "
-            "authentication, libraries, and implementation. Be concise and practical. "
-            "Keep answers short (3-5 sentences max unless asked for detail)."
+            f'AI architect assistant. Project: "{idea}". Stack: {decisions_str}.{rag_block}\n'
+            "Give concise, practical answers (3-5 sentences max unless asked for detail)."
         )
+
+        # Cap chat history to prevent quadratic token growth in long sessions
+        max_hist = max(0, self.settings.max_chat_history_messages)
+        trimmed_history = history[-max_hist:] if max_hist > 0 else []
+
         messages = [
             {"role": "system", "content": system_prompt},
             *[
@@ -393,44 +612,67 @@ class AIEngine:
                     "role": "assistant" if item.get("role") == "assistant" else "user",
                     "content": item.get("content", ""),
                 }
-                for item in history
+                for item in trimmed_history
             ],
             {"role": "user", "content": message},
         ]
 
+        models = self._candidate_models(prefer_fast=True)
         await self._semaphore.acquire()
         response: httpx.Response | None = None
+        last_err: AIEngineError | None = None
+
         try:
+            for idx, model in enumerate(models):
+                if idx > 0:
+                    self.metrics.model_fallbacks += 1
 
-            async def _open_stream(api_key: str, proxy_url: str | None) -> httpx.Response:
-                url = self._endpoint_for(proxy_url)
-                req = self._client.build_request(
-                    "POST",
-                    url,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {api_key}",
-                    },
-                    json={
-                        "model": self.settings.fireworks_model,
-                        "messages": messages,
-                        "stream": True,
-                        "temperature": 0.5,
-                        "max_tokens": 800,
-                    },
-                    timeout=self.settings.ai_stream_timeout_seconds,
-                )
-                resp = await self._client.send(req, stream=True)
-                if resp.is_error:
-                    body = await resp.aread()
-                    await resp.aclose()
-                    raise _UpstreamAPIError(
-                        f"Fireworks API error {resp.status_code}: {body.decode('utf-8', errors='replace')}",
-                        status_code=resp.status_code,
+                async def _open_stream(
+                    api_key: str,
+                    proxy_url: str | None,
+                    *,
+                    selected_model: str = model,
+                ) -> httpx.Response:
+                    url = self._endpoint_for(proxy_url)
+                    req = self._client.build_request(
+                        "POST",
+                        url,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {api_key}",
+                        },
+                        json={
+                            "model": selected_model,
+                            "messages": messages,
+                            "stream": True,
+                            "temperature": 0.4,
+                            "max_tokens": self.settings.chat_max_tokens,
+                        },
+                        timeout=self.settings.ai_stream_timeout_seconds,
                     )
-                return resp
+                    resp = await self._client.send(req, stream=True)
+                    if resp.is_error:
+                        body = await resp.aread()
+                        await resp.aclose()
+                        raise _UpstreamAPIError(
+                            f"Fireworks API error {resp.status_code}: {body.decode('utf-8', errors='replace')}",
+                            status_code=resp.status_code,
+                        )
+                    return resp
 
-            response = await self._with_retry(_open_stream)
+                try:
+                    self.metrics.llm_calls += 1
+                    response = await self._with_retry(_open_stream)
+                    break
+                except AIEngineError as exc:
+                    if exc.status_code == 404 and idx + 1 < len(models):
+                        last_err = exc
+                        logger.warning("Chat model %s unavailable (404). Trying fallback.", model)
+                        continue
+                    raise
+
+            if response is None:
+                raise last_err or AIEngineError("No AI model available", status_code=502)
         except Exception:
             if response is not None:
                 await response.aclose()

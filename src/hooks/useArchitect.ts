@@ -267,12 +267,20 @@ export function useArchitect() {
         const remaining = cats.slice(1);
         setRemainingCategories(remaining);
         const question = (data?.question as MCQuestion) || null;
-        if (question) setCurrentQuestion(question);
+        if (question) {
+          setCurrentQuestion(question);
+        } else {
+          setPhase("input");
+          toast.error("Could not generate architecture questions. Please try again.");
+          return;
+        }
 
         const id = await saveBlueprint(userIdea, [], [], remaining, null, "deciding", null, question);
         if (id) setBlueprintId(id);
       } catch (err: unknown) {
         console.error("Analysis failed:", err);
+        setPhase("input");
+        setCurrentQuestion(null);
         const msg = err instanceof Error ? err.message : "Analysis failed";
         toast.error(msg);
       } finally {

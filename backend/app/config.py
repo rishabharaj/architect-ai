@@ -43,10 +43,22 @@ class Settings(BaseSettings):
     fireworks_proxy_urls: str = ""
     fireworks_api_url: str = "https://api.fireworks.ai/inference/v1/chat/completions"
     fireworks_model: str = "accounts/fireworks/models/deepseek-v4p1-flash"
+    # Optional smaller/faster non-reasoning model for analyze/next_question/chat fallback.
+    fireworks_fast_model: str = ""
+    # Optional comma-separated backup model IDs tried if the active model returns 404 NOT_FOUND.
+    fireworks_fallback_models: str = ""
     ai_request_timeout_seconds: float = 30.0
     ai_stream_timeout_seconds: float = 60.0
     max_concurrent_requests: int = 50
     ai_max_retries: int = 3
+
+    # Hybrid Decision Graph & Token Optimization
+    use_hybrid_graph: bool = True
+    max_chat_history_messages: int = 6
+    analyze_max_tokens: int = 220
+    next_question_max_tokens: int = 512
+    guide_max_tokens: int = 1600
+    chat_max_tokens: int = 450
 
     # Rate Limiting
     rate_limit_tokens: int = 8
@@ -104,6 +116,10 @@ class Settings(BaseSettings):
     @property
     def proxy_urls_list(self) -> list[str]:
         return _split_csv(self.fireworks_proxy_urls)
+
+    @property
+    def fallback_models_list(self) -> list[str]:
+        return _split_csv(self.fireworks_fallback_models)
 
     @property
     def is_smtp_configured(self) -> bool:

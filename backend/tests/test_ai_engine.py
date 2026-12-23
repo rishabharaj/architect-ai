@@ -54,7 +54,8 @@ async def test_analyze_caches_and_strips_think_blocks() -> None:
             },
         )
 
-    _app, client, cleanup = await build_test_app(transport_handler=handler)
+    settings = make_settings(use_hybrid_graph=False)
+    _app, client, cleanup = await build_test_app(settings=settings, transport_handler=handler)
     try:
         r1 = await client.post("/api/architect-ai", json={"action": "analyze", "idea": "Notes app"})
         r2 = await client.post("/api/architect/analyze", json={"idea": "  notes app  "})
@@ -101,7 +102,8 @@ async def test_next_question_and_completion() -> None:
             },
         )
 
-    _app, client, cleanup = await build_test_app(transport_handler=handler)
+    settings = make_settings(use_hybrid_graph=False)
+    _app, client, cleanup = await build_test_app(settings=settings, transport_handler=handler)
     try:
         r1 = await client.post(
             "/api/architect-ai",
@@ -157,7 +159,8 @@ async def test_generate_guide_and_unknown_action() -> None:
             },
         )
 
-    _app, client, cleanup = await build_test_app(transport_handler=handler)
+    settings = make_settings(use_hybrid_graph=False)
+    _app, client, cleanup = await build_test_app(settings=settings, transport_handler=handler)
     try:
         resp = await client.post(
             "/api/architect-ai",
@@ -194,6 +197,7 @@ async def test_key_rotation_on_401_and_proxy_url() -> None:
     settings = make_settings(
         fireworks_api_keys="bad-key,good-key",
         fireworks_proxy_urls="https://proxy-a.workers.dev,https://proxy-b.workers.dev",
+        use_hybrid_graph=False,
     )
     _app, client, cleanup = await build_test_app(settings=settings, transport_handler=handler)
     try:
@@ -278,7 +282,12 @@ async def test_rate_limit_enforced_on_architect_endpoint() -> None:
             json={"choices": [{"message": {"content": '{"categories":[],"question":null}'}}]},
         )
 
-    settings = make_settings(rate_limit_tokens=1, rate_limit_refill=1, rate_limit_window_seconds=60)
+    settings = make_settings(
+        rate_limit_tokens=1,
+        rate_limit_refill=1,
+        rate_limit_window_seconds=60,
+        use_hybrid_graph=False,
+    )
     _app, client, cleanup = await build_test_app(settings=settings, transport_handler=handler)
     try:
         r1 = await client.post("/api/architect/analyze", json={"idea": "first"})

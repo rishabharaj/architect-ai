@@ -8,7 +8,15 @@ async def test_knowledge_base_endpoints(test_client: AsyncClient) -> None:
     assert r_all.status_code == 200
     categories = r_all.json()
     names = [c["name"] for c in categories]
-    assert names == ["Frontend", "Backend", "Database", "Authentication", "Payments", "Deployment"]
+    assert names[:6] == [
+        "Frontend",
+        "Backend",
+        "Database",
+        "Authentication",
+        "Payments",
+        "Deployment",
+    ]
+    assert len(names) >= 15
 
     r_one = await test_client.get("/api/knowledge-base/database")
     assert r_one.status_code == 200
