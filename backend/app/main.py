@@ -132,6 +132,7 @@ def create_app(
             "keyPoolSize": key_pool_size,
             "model": cfg.fireworks_model,
             "fastModel": cfg.fireworks_fast_model or cfg.fireworks_model,
+            "fastModelEndpointConfigured": bool(cfg.fast_model_api_url and cfg.fireworks_fast_model),
             "hybridGraphEnabled": cfg.use_hybrid_graph,
             "googleOAuthConfigured": bool(cfg.google_client_id),
         }

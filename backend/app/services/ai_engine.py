@@ -58,6 +58,7 @@ class UsageMetrics:
 
     graph_hits: int = 0
     cache_hits: int = 0
+    local_model_hits: int = 0
     llm_calls: int = 0
     model_fallbacks: int = 0
     estimated_tokens_saved: int = 0
@@ -289,6 +290,53 @@ class AIEngine:
 
         raise AIEngineError(str(last_error) if last_error else "AI request failed", status_code=502)
 
+    def _has_fast_endpoint(self) -> bool:
+        return bool(self.settings.fast_model_api_url and self.settings.fireworks_fast_model)
+
+    async def _call_local_fast_json(
+        self,
+        full_system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int,
+    ) -> dict[str, Any] | None:
+        api_key = self.settings.fast_model_api_key or "local"
+        response = await self._client.post(
+            self.settings.fast_model_api_url,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            json={
+                "model": self.settings.fireworks_fast_model,
+                "messages": [
+                    {"role": "system", "content": full_system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.4,
+                "max_tokens": max_tokens,
+            },
+            timeout=self.settings.fast_model_timeout_seconds,
+        )
+        if response.is_error:
+            raise AIEngineError(
+                f"Fast model API error {response.status_code}: {response.text}",
+                status_code=response.status_code,
+            )
+        result: dict[str, Any] = response.json()
+        self._record_usage(result)
+        choices = result.get("choices") or []
+        if not choices:
+            return None
+        text = (choices[0].get("message") or {}).get("content")
+        if not text:
+            return None
+        parsed = extract_json(text)
+        if parsed is None:
+            raise AIEngineError("Fast model returned invalid JSON", status_code=502)
+        return parsed
+
     async def _call_json_mode(
         self,
         system_prompt: str,
@@ -303,10 +351,28 @@ class AIEngine:
             f"Return ONLY raw JSON matching: {json_schema}\n"
             "No reasoning or markdown fences."
         )
-        models = self._candidate_models(prefer_fast=prefer_fast)
+        use_local_first = prefer_fast and self._has_fast_endpoint()
+        # When fast model lives on a separate endpoint, skip it in Fireworks candidate list.
+        models = self._candidate_models(prefer_fast=prefer_fast and not use_local_first)
         last_err: AIEngineError | None = None
 
         async with self._semaphore:
+            if use_local_first:
+                try:
+                    self.metrics.local_model_hits += 1
+                    return await self._call_local_fast_json(
+                        full_system_prompt,
+                        user_prompt,
+                        max_tokens=max_tokens,
+                    )
+                except Exception as exc:
+                    if self.key_pool.size == 0:
+                        if isinstance(exc, AIEngineError):
+                            raise
+                        raise AIEngineError(str(exc), status_code=502) from exc
+                    self.metrics.model_fallbacks += 1
+                    logger.warning("Local fast endpoint failed (%s). Falling back to Fireworks.", exc)
+
             for idx, model in enumerate(models):
                 if idx > 0:
                     self.metrics.model_fallbacks += 1
@@ -617,13 +683,53 @@ class AIEngine:
             {"role": "user", "content": message},
         ]
 
-        models = self._candidate_models(prefer_fast=True)
+        use_local_first = self._has_fast_endpoint()
+        models = self._candidate_models(prefer_fast=not use_local_first)
         await self._semaphore.acquire()
         response: httpx.Response | None = None
         last_err: AIEngineError | None = None
 
         try:
+            if use_local_first:
+                try:
+                    self.metrics.local_model_hits += 1
+                    local_key = self.settings.fast_model_api_key or "local"
+                    req = self._client.build_request(
+                        "POST",
+                        self.settings.fast_model_api_url,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {local_key}",
+                        },
+                        json={
+                            "model": self.settings.fireworks_fast_model,
+                            "messages": messages,
+                            "stream": True,
+                            "temperature": 0.4,
+                            "max_tokens": self.settings.chat_max_tokens,
+                        },
+                        timeout=self.settings.fast_model_timeout_seconds,
+                    )
+                    candidate = await self._client.send(req, stream=True)
+                    if candidate.is_error:
+                        body = await candidate.aread()
+                        await candidate.aclose()
+                        raise AIEngineError(
+                            f"Fast model API error {candidate.status_code}: {body.decode('utf-8', errors='replace')}",
+                            status_code=candidate.status_code,
+                        )
+                    response = candidate
+                except Exception as exc:
+                    if self.key_pool.size == 0:
+                        if isinstance(exc, AIEngineError):
+                            raise
+                        raise AIEngineError(str(exc), status_code=502) from exc
+                    self.metrics.model_fallbacks += 1
+                    logger.warning("Local fast chat endpoint failed (%s). Falling back to Fireworks.", exc)
+
             for idx, model in enumerate(models):
+                if response is not None:
+                    break
                 if idx > 0:
                     self.metrics.model_fallbacks += 1
 

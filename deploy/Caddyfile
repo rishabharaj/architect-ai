@@ -1,0 +1,13 @@
+{$API_DOMAIN} {
+	encode gzip zstd
+
+	reverse_proxy api:8000 {
+		# Disable buffering so OpenAI-compatible SSE chat streams arrive token-by-token
+		flush_interval -1
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+}

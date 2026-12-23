@@ -252,3 +252,83 @@ def test_kaggle_dataset_builder_produces_valid_examples() -> None:
     assert [m["role"] for m in sample["messages"]] == ["system", "user", "assistant"]
     parsed = json.loads(sample["messages"][2]["content"])
     assert "categories" in parsed
+
+
+async def test_local_fast_model_endpoint_and_fireworks_fallback() -> None:
+    seen_urls: list[str] = []
+    fail_local = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_urls.append(url)
+        if url.startswith("http://ollama:11434"):
+            if fail_local:
+                return httpx.Response(503, text="ollama warming up")
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "categories": ["Platform", "Frontend", "Backend", "Database"],
+                                        "suggestions": ["Caching"],
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 55, "completion_tokens": 22},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "categories": ["Platform", "Frontend", "Backend", "Deployment"],
+                                    "suggestions": ["Monitoring"],
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    settings = make_settings(
+        fast_model_api_url="http://ollama:11434/v1/chat/completions",
+        fast_model_api_key="ollama",
+        fireworks_fast_model="qwen2.5:3b",
+        fireworks_model="accounts/fireworks/models/deepseek-v4p1-flash",
+    )
+    _app, client, cleanup = await build_test_app(settings=settings, transport_handler=handler)
+    try:
+        r_ok = await client.post(
+            "/api/architect-ai",
+            json={"action": "analyze", "idea": "Zorbqlx frobnitz alpha"},
+        )
+        assert r_ok.status_code == 200
+        assert seen_urls == ["http://ollama:11434/v1/chat/completions"]
+        usage1 = (await client.get("/api/metrics")).json()["usage"]
+        assert usage1["local_model_hits"] == 1
+        assert usage1["llm_calls"] == 0
+
+        fail_local = True
+        r_fb = await client.post(
+            "/api/architect-ai",
+            json={"action": "analyze", "idea": "Zorbqlx frobnitz beta"},
+        )
+        assert r_fb.status_code == 200
+        assert seen_urls[-2].startswith("http://ollama:11434")
+        assert seen_urls[-1].startswith("https://api.fireworks.ai")
+        usage2 = (await client.get("/api/metrics")).json()["usage"]
+        assert usage2["local_model_hits"] == 2
+        assert usage2["model_fallbacks"] == 1
+        assert usage2["llm_calls"] == 1
+    finally:
+        await cleanup()

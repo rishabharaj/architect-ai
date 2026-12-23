@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     fireworks_model: str = "accounts/fireworks/models/deepseek-v4p1-flash"
     # Optional smaller/faster non-reasoning model for analyze/next_question/chat fallback.
     fireworks_fast_model: str = ""
+    # Optional separate OpenAI-compatible endpoint (e.g. local Ollama/llama.cpp on VPS)
+    # used for fast/custom calls, falling back to Fireworks AI on error or timeout.
+    fast_model_api_url: str = ""
+    fast_model_api_key: str = ""
+    fast_model_timeout_seconds: float = 25.0
     # Optional comma-separated backup model IDs tried if the active model returns 404 NOT_FOUND.
     fireworks_fallback_models: str = ""
     ai_request_timeout_seconds: float = 30.0
